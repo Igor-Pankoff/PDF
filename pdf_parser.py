@@ -138,21 +138,35 @@ def money_from_line(line: str) -> float | None:
     return values[-1] if values else None
 
 
+ROW_TOLERANCE = 3.0
+
+
 def extract_lines(pdf_path: str | Path) -> list[str]:
-    """Возвращает строки текста PDF (по словам, слева направо, сверху вниз)."""
+    """Возвращает строки текста PDF (по словам, слева направо, сверху вниз).
+
+    Слова объединяются по высоте: колонки таблицы лежат в разных блоках PDF,
+    но на одной высоте — это одна строка таблицы.
+    """
     lines: list[str] = []
     with pymupdf.open(str(pdf_path)) as doc:
         for page in doc:
             # word = (x0, y0, x1, y1, text, block_no, line_no, word_no)
-            grouped: dict[tuple[int, int], list[tuple[float, float, str]]] = {}
-            for x0, y0, _x1, _y1, word, block_no, line_no, _word_no in page.get_text("words"):
-                grouped.setdefault((block_no, line_no), []).append((x0, y0, word))
+            words = [(x0, y0, text) for x0, y0, _x1, _y1, text, *_ in page.get_text("words")]
+            words.sort(key=lambda item: (item[1], item[0]))
+
+            rows: list[list[tuple[float, float, str]]] = []
+            for word in words:
+                if rows and abs(word[1] - rows[-1][0][1]) <= ROW_TOLERANCE:
+                    rows[-1].append(word)
+                else:
+                    rows.append([word])
+
             page_rows: list[tuple[float, str]] = []
-            for words in grouped.values():
-                words.sort(key=lambda item: item[0])
-                text = clean_space(" ".join(item[2] for item in words))
+            for row in rows:
+                row.sort(key=lambda item: item[0])
+                text = clean_space(" ".join(item[2] for item in row))
                 if text:
-                    page_rows.append((min(item[1] for item in words), text))
+                    page_rows.append((min(item[1] for item in row), text))
             page_rows.sort(key=lambda item: item[0])
             lines.extend(text for _y, text in page_rows)
     return lines
