@@ -50,11 +50,21 @@ TOTAL_LABEL_RE = re.compile(
     r"(итоговая\s+стоимость|итого|всего|итог|общая\s+стоимость)", re.IGNORECASE
 )
 
-CONTRACT_TOTAL_RE = re.compile(r"^Итого\s+по\s+договору(?=\s|$)(.*)$", re.IGNORECASE)
-FILIAL_TOTAL_RE = re.compile(r"^Итого\s+по\s+филиалу(?=\s|$)(.*)$", re.IGNORECASE)
+# Как в branches.py: после слова «договору»/«филиалу» может стоять пробел или двоеточие.
+CONTRACT_TOTAL_RE = re.compile(r"^Итого\s+по\s+договору(?=[\s:]|$)(.*)$", re.IGNORECASE)
+FILIAL_TOTAL_RE = re.compile(r"^Итого\s+по\s+филиалу(?=[\s:]|$)(.*)$", re.IGNORECASE)
 
-# «ф-л», «ф л», «фл» — сокращение слова «филиал»; дефис бывает разный или потерян.
-FL_LABEL_RE = re.compile(r"(?:^|\s)ф[\s\-\u2010\u2011\u2012\u2013\u2014]*л(?=\.|\s|$)", re.IGNORECASE)
+# «ф-л», «ф л», «фл», «филиал»; дефис бывает разный или потерян.
+FL_LABEL_RE = re.compile(
+    r"(?:^|[\s(])(?:ф[\s\-\u2010\u2011\u2012\u2013\u2014]*л|филиал)(?=[\s.,:;)]|$)",
+    re.IGNORECASE,
+)
+
+# Денежная сумма: как в branches.py, нужен десятичный разделитель.
+MONEY_RE = re.compile(
+    r"(?<![\d.,])[-+\u2212]? *(?:\d{1,3}(?:[ \u00A0\u202F]\d{3})+|\d+)[.,]\d+(?!\d)"
+)
+CONTRACT_ID_RE = re.compile(r"№ *\d+(?= )")
 
 
 def clean_space(value: str) -> str:
@@ -92,6 +102,15 @@ def parse_amount(raw: str | None) -> float | None:
 
 
 def money_from_line(line: str) -> float | None:
+    text = clean_space(line)
+    exact: list[float] = []
+    for match in MONEY_RE.finditer(CONTRACT_ID_RE.sub("", text)):
+        number = parse_amount(match.group())
+        if number is not None:
+            exact.append(number)
+    if exact:
+        return exact[-1]
+
     values: list[float] = []
     for match in NUMBER_RE.finditer(line):
         token = match.group(1)
@@ -145,16 +164,18 @@ def is_branch_header(line: str) -> bool:
         return False
     if re.search(r"\d{9,}", text):
         return False
+    # Как в branches.py: служебные слова сравниваются без учёта регистра,
+    # иначе строка «итого по филиалу» может стать заголовком филиала.
+    lower = text.casefold()
     for keyword in SKIP_KEYWORDS:
-        if keyword in text:
+        if keyword.casefold() in lower:
             return False
     return "Москва" in text or "Санкт-Петербург" in text or bool(FL_LABEL_RE.search(text))
 
 
 def is_moscow(branch: str) -> bool:
-    return bool(re.search(r"москва", branch, re.IGNORECASE)) and not re.search(
-        r"sms", branch, re.IGNORECASE
-    )
+    """В branches.py особая логика работает только для строки-заголовка «Москва»."""
+    return clean_space(branch).casefold() == MOSCOW_NAME.casefold()
 
 
 def normalize_branch(branch: str) -> str:
@@ -250,6 +271,7 @@ def parse_pdf_file(file_path: str | Path) -> dict:
     rows: list[dict] = []
     warnings: list[str] = []
     current: dict | None = None
+    closed = False
     moscow_contract_totals: list[float] = []
     moscow_filial_fallback: float | None = None
 
@@ -286,16 +308,26 @@ def parse_pdf_file(file_path: str | Path) -> dict:
         moscow_contract_totals = []
         moscow_filial_fallback = None
 
+    def finish_block() -> None:
+        """Закрывает блок текущего филиала и очищает накопленные суммы."""
+        nonlocal current, closed, moscow_contract_totals, moscow_filial_fallback
+        if current and current["is_moscow"]:
+            finalize_moscow()
+        current = None
+        closed = False
+        moscow_contract_totals = []
+        moscow_filial_fallback = None
+
     for index, line in enumerate(lines):
         if is_branch_header(line):
-            if current and current["is_moscow"]:
-                finalize_moscow()
-            current = {"name": normalize_branch(line), "is_moscow": is_moscow(line)}
-            if current["is_moscow"]:
-                moscow_contract_totals = []
-                moscow_filial_fallback = None
-            else:
-                add_row(rows, current["name"], None, "pending")
+            name = normalize_branch(line)
+            # Как в branches.py: повтор того же заголовка до итога продолжает блок.
+            if current and name == current["name"] and not closed:
+                continue
+            finish_block()
+            current = {"name": name, "is_moscow": is_moscow(line)}
+            if not current["is_moscow"]:
+                add_row(rows, name, None, "pending")
             continue
 
         if not current:
@@ -311,17 +343,20 @@ def parse_pdf_file(file_path: str | Path) -> dict:
 
         match_filial = FILIAL_TOTAL_RE.match(line)
         if match_filial:
+            # В branches.py строка «Итого по филиалу» закрывает блок «Москва».
+            closed = True
             amount = amount_after_label(lines, index, match_filial.group(1))
-            if amount is not None:
-                if current["is_moscow"]:
-                    moscow_filial_fallback = amount
-                else:
-                    add_row(rows, current["name"], amount, "filial")
+            if amount is None:
+                continue
+            if current["is_moscow"]:
+                moscow_filial_fallback = amount
+            else:
+                add_row(rows, current["name"], amount, "filial")
 
-    if current and current["is_moscow"]:
-        finalize_moscow()
+    finish_block()
 
     if not rows:
+        # Запасной разбор нужен только когда не найдено ни одного филиала.
         fallback = fallback_parse(lines, file_path)
         rows = fallback["rows"]
         warnings.extend(fallback["warnings"])
